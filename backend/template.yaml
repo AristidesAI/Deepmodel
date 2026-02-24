@@ -1,0 +1,252 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Deepmodel artifact pipeline (ingest -> convert -> CoreML download)
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    MemorySize: 1024
+    Timeout: 60
+    Architectures:
+      - arm64
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref ModelsTable
+        BUCKET_NAME: !Ref ArtifactsBucket
+        API_SECRET: !Ref ApiSecret
+        STATE_MACHINE_ARN: !Ref ConversionStateMachine
+
+Parameters:
+  ApiSecret:
+    Type: String
+    NoEcho: true
+    Description: Shared secret used by Lambdas to authorize mutation and presign requests (pass to iOS app)
+  ConverterImage:
+    Type: String
+    Description: ECR image URI that performs quantization + CoreML export (expects S3 input/output)
+  VpcSubnets:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Subnets for Fargate conversion tasks
+  VpcSecurityGroups:
+    Type: List<AWS::EC2::SecurityGroup::Id>
+    Description: Security groups for Fargate conversion tasks
+
+Resources:
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowMethods: ['GET', 'POST', 'OPTIONS']
+        AllowOrigins: ['*']
+        AllowHeaders: ['Content-Type', 'Authorization', 'x-api-key']
+
+  ArtifactsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  ModelsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+
+  ModelsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: models.handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref ModelsTable
+        - Statement:
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource: !Sub '${ArtifactsBucket.Arn}/*'
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /models
+            Method: GET
+
+  IngestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: ingest.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ModelsTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - states:StartExecution
+              Resource: !Ref ConversionStateMachine
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /ingest
+            Method: POST
+
+  DownloaderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: download.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:PutObject
+              Resource: !Sub '${ArtifactsBucket.Arn}/*'
+
+  FinalizeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: finalize.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ModelsTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:HeadObject
+              Resource: !Sub '${ArtifactsBucket.Arn}/*'
+
+  ConverterCluster:
+    Type: AWS::ECS::Cluster
+
+  ConverterTaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: ConverterTaskS3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt ArtifactsBucket.Arn
+                  - !Sub '${ArtifactsBucket.Arn}/*'
+
+  ConverterTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      RequiresCompatibilities: [FARGATE]
+      Cpu: '4096'
+      Memory: '8192'
+      NetworkMode: awsvpc
+      ExecutionRoleArn: !GetAtt ConverterTaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt ConverterTaskExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: converter
+          Image: !Ref ConverterImage
+          Essential: true
+          Environment:
+            - Name: BUCKET_NAME
+              Value: !Ref ArtifactsBucket
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Sub '/aws/ecs/deepmodel-converter'
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: ecs
+
+  ConversionStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: deepmodel-conversion
+      Definition:
+        StartAt: DownloadSource
+        States:
+          DownloadSource:
+            Type: Task
+            Resource: !GetAtt DownloaderFunction.Arn
+            OutputPath: '$'
+            Next: RunConversion
+          RunConversion:
+            Type: Task
+            Resource: arn:aws:states:::ecs:runTask.sync
+            Parameters:
+              Cluster: !Ref ConverterCluster
+              TaskDefinition: !Ref ConverterTaskDefinition
+              LaunchType: FARGATE
+              NetworkConfiguration:
+                AwsvpcConfiguration:
+                  Subnets: !Ref VpcSubnets
+                  SecurityGroups: !Ref VpcSecurityGroups
+                  AssignPublicIp: ENABLED
+              Overrides:
+                ContainerOverrides:
+                  - Name: converter
+                    Environment:
+                      - Name: MODEL_ID
+                        Value.$: $.modelId
+                      - Name: SOURCE_KEY
+                        Value.$: $.sourceKey
+                      - Name: OUTPUT_PREFIX
+                        Value.$: $.outputPrefix
+            Next: Finalize
+          Finalize:
+            Type: Task
+            Resource: !GetAtt FinalizeFunction.Arn
+            End: true
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref DownloaderFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref FinalizeFunction
+        - Statement:
+            - Effect: Allow
+              Action:
+                - ecs:RunTask
+                - ecs:StopTask
+                - iam:PassRole
+              Resource: '*'
+
+Outputs:
+  ApiEndpoint:
+    Description: API Gateway endpoint
+    Value: !Sub 'https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com'
+  BucketName:
+    Description: Artifact bucket
+    Value: !Ref ArtifactsBucket
+  TableName:
+    Description: Models table
+    Value: !Ref ModelsTable
+  StateMachineArn:
+    Description: Conversion state machine ARN
+    Value: !Ref ConversionStateMachine
